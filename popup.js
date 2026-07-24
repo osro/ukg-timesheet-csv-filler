@@ -175,14 +175,19 @@ async function pageFill(entries) {
       const dayNum = dm ? parseInt(dm[1], 10) : null;
       const wm = text.match(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/i);
       const weekday = wm ? wm[1].toLowerCase() : null;
-      return { td, text, dayNum, weekday };
+      // Public holidays render a "DELETED" marker in the day cell and have no
+      // editable entry rows — nothing to fill, so flag them to skip.
+      const deleted = /\bDELETED\b/i.test(text);
+      return { td, text, dayNum, weekday, deleted };
     });
   }
 
   function entryDetailForDayCell(dayCellTd) {
     const tr = dayCellTd.closest('tr');
     if (!tr) return null;
-    return tr.querySelector('timesheet-entry-detail') || null;
+    // UKG wraps this as <wfm-timesheet-entry-detail>; older builds used the
+    // unprefixed tag. Match either so a component rename doesn't break us.
+    return tr.querySelector('wfm-timesheet-entry-detail, timesheet-entry-detail') || null;
   }
 
   function findEditRows(entryDetail) {
@@ -193,7 +198,10 @@ async function pageFill(entries) {
       if (!tr) return null;
       const startInput = tr.querySelector('wsk-time-input[name="startTime"] input[data-automation="timeInput"]');
       const endInput   = tr.querySelector('wsk-time-input[name="time"]      input[data-automation="timeInput"]');
-      const tcDropdown = tr.querySelector('[data-automation="laborMetricTIME_CODEDropdown"]');
+      // Time Code is now an Angular ng-select (was ui-select in older builds).
+      const tcDropdown = tr.querySelector('wfm-labor-metric-input ng-select') ||
+                         tr.querySelector('ng-select') ||
+                         tr.querySelector('[data-automation="laborMetricTIME_CODEDropdown"]');
       return { tr, startInput, endInput, tcDropdown };
     }).filter(Boolean);
   }
@@ -219,39 +227,46 @@ async function pageFill(entries) {
     return true;
   }
 
+  // ng-select time-code picker. The selected value shows in .ng-value-label;
+  // options render as .ng-option inside a .ng-dropdown-panel (which ng-select
+  // may append to <body>, so we fall back to a document-wide search).
   async function selectTimeCode(tcDropdown, code) {
     if (!tcDropdown) throw new Error('No time-code dropdown for row');
-    const display = tcDropdown.querySelector('.ui-select-match-text [ng-bind]') ||
-                    tcDropdown.querySelector('.ui-select-match-text');
-    const current = display ? (display.textContent || '').trim() : '';
+
+    const label = tcDropdown.querySelector('.ng-value-label');
+    const current = label ? (label.textContent || '').trim()
+                          : (tcDropdown.getAttribute('title') || '').trim();
     if (current && current.toLowerCase() === code.toLowerCase()) return true;
 
-    const toggle = tcDropdown.querySelector('.ui-select-toggle');
-    if (!toggle) throw new Error('No toggle on time-code dropdown');
-    toggle.click();
+    const container = tcDropdown.querySelector('.ng-select-container') || tcDropdown;
+    container.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    container.click();
 
-    const choice = await waitFor(() => {
-      const items = tcDropdown.querySelectorAll('.ui-select-choices li, .ui-select-choices-row, [role="option"]');
+    const matchOption = (root) => {
+      const items = root.querySelectorAll('.ng-option');
       for (const it of items) {
         const txt = (it.textContent || '').trim();
         if (txt && txt.toLowerCase() === code.toLowerCase()) return it;
       }
       for (const it of items) {
         const txt = (it.textContent || '').trim();
-        if (new RegExp('\\b' + code.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\b', 'i').test(txt)) return it;
+        if (new RegExp('\\b' + code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(txt)) return it;
       }
       return null;
-    }, { timeout: 2500 });
+    };
+
+    const choice = await waitFor(
+      () => matchOption(tcDropdown) || matchOption(document),
+      { timeout: 2500 }
+    );
 
     if (!choice) {
-      try { toggle.click(); } catch (_) {}
+      try { container.click(); } catch (_) {}
       throw new Error(`Time code "${code}" not found in dropdown`);
     }
 
-    const clickTarget = choice.querySelector('.ui-select-choices-row-inner') ||
-                        choice.querySelector('a, span, div') ||
-                        choice;
-    clickTarget.click();
+    choice.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    choice.click();
     await sleep(80);
     return true;
   }
@@ -293,12 +308,19 @@ async function pageFill(entries) {
   let skippedExisting = 0;
   let skippedWeekend = 0;
   let skippedUnknown = 0;
+  let skippedDeleted = 0;
   let totalEntries = 0;
   let errors = 0;
   const needed = entries.length;
 
   for (const cell of cells) {
     const label = cell.text.replace(/\s+/g, ' ').trim() || `day ${cell.dayNum ?? '?'}`;
+
+    if (cell.deleted) {
+      skippedDeleted++;
+      log(`· ${label}: marked DELETED (holiday) — skipped.`, 'warn');
+      continue;
+    }
 
     if (cell.weekday && WEEKENDS.includes(cell.weekday)) {
       skippedWeekend++;
@@ -321,33 +343,32 @@ async function pageFill(entries) {
 
     let available = existingRows.length || 0;
 
-    while (available < 1) {
-      const ok = await clickAddEditFor(cell.td);
-      if (!ok) break;
-      existingRows = findEditRows(detail);
-      available = existingRows.length;
-      if (available >= 1) break;
-    }
-
+    // Add editable rows until we have as many as we need. A single bounded loop
+    // handles both "open the detail panel for the first row" and "add extra rows".
+    // Each iteration must grow the row count; if it doesn't (e.g. we can't read
+    // the detail rows, or the day is locked), we break instead of clicking forever.
+    // This is the guard the old first loop was missing: when a UKG UI change made
+    // findEditRows return nothing, that loop clicked "Add Time" endlessly.
     while (available < needed) {
+      const before = available;
       const ok = await clickAddEditFor(cell.td);
       if (!ok) {
         log(`  · ${label}: couldn't find "Add Time" button to add row ${available + 1}.`, 'err');
         errors++;
         break;
       }
-      const before = available;
       await waitFor(() => {
         existingRows = findEditRows(detail);
         return existingRows.length > before;
       }, { timeout: 1500 });
       available = existingRows.length;
       if (available === before) {
-        log(`  · ${label}: row didn't appear after clicking Add Time.`, 'err');
-        errors++;
+        log(`  · ${label}: no editable row appeared after clicking Add/Edit (holiday or locked day?) — skipped.`, 'warn');
         break;
       }
     }
+
+    if (available === 0) continue;
 
     const fillCount = Math.min(available, needed);
     let dayOk = true;
@@ -375,6 +396,7 @@ async function pageFill(entries) {
     `Filled ${filledDays} weekday(s), ${totalEntries} total entries.`
   ];
   if (skippedExisting) summaryParts.push(`${skippedExisting} skipped (already had data).`);
+  if (skippedDeleted)  summaryParts.push(`${skippedDeleted} holiday day(s) skipped (DELETED).`);
   if (skippedWeekend)  summaryParts.push(`${skippedWeekend} weekend day(s) skipped.`);
   if (skippedUnknown)  summaryParts.push(`${skippedUnknown} day(s) skipped (unknown weekday).`);
   if (errors)          summaryParts.push(`${errors} error(s) — see log.`);
